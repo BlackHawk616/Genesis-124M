@@ -53,7 +53,7 @@ def save_checkpoint(
         "best_val_loss":        best_val_loss,
         "train_losses":         train_losses,
         "val_losses":           val_losses,
-        "model_state_dict":     model.state_dict(),
+        "model_state_dict":     (model.module if hasattr(model, 'module') else model).state_dict(),
         "optimizer_state_dict": optimizer.state_dict(),
         "scaler_state_dict":    scaler.state_dict() if scaler is not None else None,
     }, path)
@@ -155,7 +155,7 @@ def train_model_pro(
     os.makedirs(checkpoint_dir, exist_ok=True)
 
     use_amp = (device.type == "cuda")
-    scaler  = torch.cuda.amp.GradScaler() if use_amp else None
+    scaler  = torch.amp.GradScaler("cuda") if use_amp else None
 
     if use_amp:
         torch.backends.cuda.matmul.allow_tf32 = True

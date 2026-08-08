@@ -21,13 +21,75 @@ from tokenizer import text_to_token_ids, token_ids_to_text
 DEFAULT_CKPT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "wiki_model.pt")
 
 
-def load_model(ckpt_path: str, device: torch.device) -> GPTModel:
+def _extract_state_dict(ckpt: dict) -> dict:
+    if "model" in ckpt:
+        return ckpt["model"]
+    if "model_state_dict" in ckpt:
+        return ckpt["model_state_dict"]
+    if "tok_emb.weight" in ckpt and "pos_emb.weight" in ckpt:
+        return ckpt
+    raise KeyError("Unsupported checkpoint format: missing model weights")
+
+
+def _infer_cfg_from_state_dict(state_dict: dict) -> dict:
+    tok_emb = state_dict["tok_emb.weight"]
+    pos_emb = state_dict["pos_emb.weight"]
+    vocab_size, emb_dim = tok_emb.shape
+    context_length = pos_emb.shape[0]
+
+    layer_ids = []
+    for key in state_dict.keys():
+        if key.startswith("trf_blocks."):
+            parts = key.split(".")
+            if len(parts) > 1 and parts[1].isdigit():
+                layer_ids.append(int(parts[1]))
+    n_layers = (max(layer_ids) + 1) if layer_ids else 0
+
+    # Heuristic: common GPT configs use head_dim=64
+    if emb_dim % 64 == 0:
+        n_heads = emb_dim // 64
+    elif emb_dim % 32 == 0:
+        n_heads = emb_dim // 32
+    elif emb_dim % 16 == 0:
+        n_heads = emb_dim // 16
+    else:
+        n_heads = 1
+
+    qkv_bias = any(key.endswith("att.W_query.bias") for key in state_dict.keys())
+
+    return {
+        "vocab_size": vocab_size,
+        "context_length": context_length,
+        "emb_dim": emb_dim,
+        "n_heads": n_heads,
+        "n_layers": n_layers,
+        "drop_rate": 0.1,
+        "qkv_bias": qkv_bias,
+    }
+
+
+def load_model(ckpt_path: str, device: torch.device, cfg_override: dict | None = None) -> GPTModel:
     ckpt = torch.load(ckpt_path, map_location=device)
-    model = GPTModel(ckpt["cfg"])
-    model.load_state_dict(ckpt["model"])
+    if not isinstance(ckpt, dict):
+        raise TypeError("Checkpoint must be a dict-like object")
+
+    state_dict = _extract_state_dict(ckpt)
+    cfg = cfg_override or ckpt.get("cfg") or _infer_cfg_from_state_dict(state_dict)
+
+    model = GPTModel(cfg)
+    model.load_state_dict(state_dict)
     model.to(device)
     model.eval()
     return model
+
+
+def load_cfg(ckpt_path: str) -> dict:
+    ckpt = torch.load(ckpt_path, map_location="cpu")
+    if not isinstance(ckpt, dict):
+        raise TypeError("Checkpoint must be a dict-like object")
+    if "cfg" in ckpt:
+        return ckpt["cfg"]
+    return _infer_cfg_from_state_dict(_extract_state_dict(ckpt))
 
 
 def generate(
@@ -107,7 +169,7 @@ if __name__ == "__main__":
     tokenizer = tiktoken.get_encoding("gpt2")
     model = load_model(args.ckpt, device)
 
-    cfg = torch.load(args.ckpt, map_location="cpu")["cfg"]
+    cfg = load_cfg(args.ckpt)
     print(f"Model   : emb={cfg['emb_dim']} heads={cfg['n_heads']} layers={cfg['n_layers']}")
     print(f"Prompt  : {args.prompt!r}\n")
 

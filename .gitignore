@@ -1,0 +1,44 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+*.egg-info/
+dist/
+build/
+*.egg
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Model checkpoints & data (too large for GitHub)
+*.pt
+*.pth
+*.bin
+*.safetensors
+train.txt
+*.txt
+!requirements.txt
+!genesis_hall_of_frame.txt
+
+# Training logs
+train_log.csv
+phase2_log.csv
+
+# Phase 2 data cache
+phase2_data/
+
+# IDE / OS
+.DS_Store
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# Jupyter
+.ipynb_checkpoints/
+
+# Claude / Antigravity
+.claude/

@@ -1,0 +1,4 @@
+torch>=2.0.0
+tiktoken>=0.6.0
+datasets>=2.18.0
+flask>=3.0.0
