@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="/assets/genesis_banner.pnggenesis_banner.png" alt="Genesis banner" style="max-width:100%; height:auto;" />
+  <img src="assets/genesis_banner.png" alt="Genesis banner" style="max-width:100%; height:auto;" />
 </p>
 
 # 🧠 Genesis — GPT-2 From Scratch
