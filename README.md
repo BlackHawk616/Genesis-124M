@@ -1,9 +1,12 @@
+<p align="center">
+  <img src="/assets/genesis_banner.pnggenesis_banner.png" alt="Genesis banner" style="max-width:100%; height:auto;" />
+</p>
+
 # 🧠 Genesis — GPT-2 From Scratch
 
 <div align="center">
 
 **A 163M parameter language model built from scratch using PyTorch.**
-
 *No HuggingFace `transformers`. No pretrained weights. Every layer written by hand.*
 
 [![Python](https://img.shields.io/badge/Python-3.10+-blue?logo=python&logoColor=white)](https://python.org)
