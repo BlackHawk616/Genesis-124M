@@ -22,9 +22,12 @@ import time
 import argparse
 import gc
 import itertools
+import glob
+import json
 
 import torch
 import torch.nn.functional as F
+import numpy as np
 from torch.utils.data import Dataset, DataLoader
 import tiktoken
 
@@ -93,6 +96,58 @@ def efficient_dataloader(
     )
 
 
+class DiskTokenDataset(Dataset):
+    """Sliding-window dataset backed by token shards on disk.
+
+    Each shard is memory-mapped, so only the current batch is copied into
+    RAM. The dataset can expose a slice of a virtual concatenation of shards.
+    """
+
+    def __init__(self, shards, max_length: int, stride: int, start: int = 0, end: int = None):
+        self.shards = [
+            (np.memmap(path, dtype=np.int32, mode="r", shape=(length,)), length)
+            for path, length in shards
+        ]
+        self.max_length = max_length
+        self.stride = stride
+        self.start = start
+        self.end = end if end is not None else sum(length for _, length in self.shards)
+        self.n_samples = max(0, (self.end - self.start - max_length) // stride)
+        self._offsets = []
+        offset = 0
+        for _, length in self.shards:
+            self._offsets.append(offset)
+            offset += length
+
+    def __len__(self):
+        return self.n_samples
+
+    def _read(self, start: int, end: int) -> np.ndarray:
+        parts = []
+        for (shard, length), offset in zip(self.shards, self._offsets):
+            shard_end = offset + length
+            if start < shard_end and end > offset:
+                left = max(start, offset) - offset
+                right = min(end, shard_end) - offset
+                parts.append(np.asarray(shard[left:right]))
+        if len(parts) == 1:
+            return parts[0].copy()
+        return np.concatenate(parts)
+
+    def __getitem__(self, idx):
+        start = self.start + idx * self.stride
+        input_ids = torch.from_numpy(self._read(start, start + self.max_length)).long()
+        target_ids = torch.from_numpy(self._read(start + 1, start + self.max_length + 1)).long()
+        return input_ids, target_ids
+
+
+def disk_dataloader(shards, batch_size, max_length, stride, start=0, end=None,
+                    shuffle=True, drop_last=True):
+    dataset = DiskTokenDataset(shards, max_length, stride, start=start, end=end)
+    return DataLoader(dataset, batch_size=batch_size, shuffle=shuffle,
+                      drop_last=drop_last, num_workers=0)
+
+
 # ─── Data Download & Preparation ─────────────────────────────────────
 
 def download_cosmopedia(save_path: str) -> None:
@@ -154,34 +209,51 @@ def download_tinystories(save_path: str) -> None:
     print(f"\nTinyStories saved ({size_mb:.1f} MB): {save_path}")
 
 
-def tokenize_file(
-    path: str, tokenizer: tiktoken.Encoding, desc: str = ""
-) -> torch.Tensor:
+def tokenize_file(path: str, tokenizer: tiktoken.Encoding, output_dir: str,
+                  prefix: str, desc: str = "", chunk_chars: int = 8_000_000):
     """
-    Tokenize a text file in chunks, returning a single contiguous tensor.
-    Processes 10MB at a time to avoid Python int-list memory explosion.
+    Tokenize a text file into resumable int32 shards on Drive.
+    No complete text, token list, or combined tensor is kept in RAM.
     """
-    print(f"Tokenizing {desc}...", end=" ", flush=True)
-    text = open(path, encoding="utf-8").read()
-    text_len = len(text)
+    os.makedirs(output_dir, exist_ok=True)
+    manifest_path = os.path.join(output_dir, f"{prefix}_tokens.json")
+    source_size = os.path.getsize(path)
+    if os.path.exists(manifest_path):
+        with open(manifest_path, encoding="utf-8") as f:
+            manifest = json.load(f)
+        if (manifest.get("source_size") == source_size and
+                all(os.path.exists(shard["path"]) for shard in manifest["shards"])):
+            print(f"{desc} tokens already cached ({manifest['token_count'] / 1e6:.1f}M)")
+            return [(shard["path"], shard["length"]) for shard in manifest["shards"]]
 
-    chunk_size = 10_000_000  # 10MB chunks
-    chunks = []
-    for i in range(0, text_len, chunk_size):
-        ids = tokenizer.encode(
-            text[i : i + chunk_size], allowed_special={"<|endoftext|>"}
-        )
-        chunks.append(torch.tensor(ids, dtype=torch.long))
+    for old_path in glob.glob(os.path.join(output_dir, f"{prefix}_tokens_*.bin")):
+        os.remove(old_path)
 
-    del text
-    gc.collect()
+    print(f"Tokenizing {desc} in disk-backed chunks...", flush=True)
+    shards = []
+    token_count = 0
+    with open(path, encoding="utf-8") as text_file:
+        shard_index = 0
+        while True:
+            text = text_file.read(chunk_chars)
+            if not text:
+                break
+            ids = tokenizer.encode(text, allowed_special={"<|endoftext|>"})
+            shard_path = os.path.join(output_dir, f"{prefix}_tokens_{shard_index:05d}.bin")
+            np.asarray(ids, dtype=np.int32).tofile(shard_path)
+            shards.append({"path": shard_path, "length": len(ids)})
+            token_count += len(ids)
+            shard_index += 1
+            del text, ids
+            gc.collect()
+            if shard_index % 10 == 0:
+                print(f"  {token_count / 1e6:.1f}M tokens", end="\r", flush=True)
 
-    result = torch.cat(chunks)
-    del chunks
-    gc.collect()
-
-    print(f"{len(result) / 1e6:.1f}M tokens")
-    return result
+    manifest = {"source_size": source_size, "token_count": token_count, "shards": shards}
+    with open(manifest_path, "w", encoding="utf-8") as f:
+        json.dump(manifest, f)
+    print(f"\n{desc}: {token_count / 1e6:.1f}M tokens cached in {len(shards)} shards")
+    return [(shard["path"], shard["length"]) for shard in shards]
 
 
 def prepare_data(
@@ -210,61 +282,49 @@ def prepare_data(
     download_cosmopedia(cosmo_path)
     download_tinystories(tiny_path)
 
-    # 2. Tokenize each dataset separately (memory efficient)
+    # 2. Tokenize each dataset separately into Drive-backed shards.
     print()
-    cosmo_tokens = tokenize_file(cosmo_path, tokenizer, "Cosmopedia-100k")
-    tiny_tokens = tokenize_file(tiny_path, tokenizer, "TinyStories")
-
-    # 3. Concatenate with <|endoftext|> separator between datasets
-    sep = torch.tensor(
-        tokenizer.encode("<|endoftext|>", allowed_special={"<|endoftext|>"}),
-        dtype=torch.long,
-    )
-    all_tokens = torch.cat([cosmo_tokens, sep, tiny_tokens])
-    del cosmo_tokens, tiny_tokens
-    gc.collect()
-
-    total = len(all_tokens)
+    cosmo_shards = tokenize_file(cosmo_path, tokenizer, save_dir, "cosmopedia", "Cosmopedia-100k")
+    tiny_shards = tokenize_file(tiny_path, tokenizer, save_dir, "tinystories", "TinyStories")
+    separator_path = os.path.join(save_dir, "dataset_separator.bin")
+    if not os.path.exists(separator_path):
+        np.asarray(
+            tokenizer.encode("<|endoftext|>", allowed_special={"<|endoftext|>"}),
+            dtype=np.int32,
+        ).tofile(separator_path)
+    separator_shards = [(separator_path, len(tokenizer.encode(
+        "<|endoftext|>", allowed_special={"<|endoftext|>"}
+    )))]
+    all_shards = cosmo_shards + separator_shards + tiny_shards
+    total = sum(length for _, length in all_shards)
     print(f"\nCombined: {total / 1e6:.1f}M tokens")
 
-    # 4. Train / Val split (token-level)
+    # 3. Train / Val split (token-level), without copying token data.
     split_idx = int(total * (1 - val_ratio))
-    train_tokens = all_tokens[:split_idx]
-    val_tokens = all_tokens[split_idx:]
-    del all_tokens
-    gc.collect()
-
     print(
-        f"Train: {len(train_tokens) / 1e6:.1f}M tokens  |  "
-        f"Val: {len(val_tokens) / 1e6:.1f}M tokens"
+        f"Train: {split_idx / 1e6:.1f}M tokens  |  "
+        f"Val: {(total - split_idx) / 1e6:.1f}M tokens"
     )
 
-    # 5. Build DataLoaders
-    train_loader = efficient_dataloader(
-        train_tokens, batch_size, context, stride, shuffle=True, drop_last=True
-    )
-    val_loader = efficient_dataloader(
-        val_tokens, batch_size, context, stride, shuffle=False, drop_last=False
-    )
+    # 4. Build loaders that read only the requested windows from mmap shards.
+    train_loader = disk_dataloader(all_shards, batch_size, context, stride,
+                                   start=0, end=split_idx, shuffle=True, drop_last=True)
+    val_loader = disk_dataloader(all_shards, batch_size, context, stride,
+                                 start=split_idx, end=total, shuffle=False, drop_last=False)
 
     print(
         f"Train batches: {len(train_loader):,}  |  "
         f"Val batches: {len(val_loader):,}"
     )
 
-    # 6. WikiText validation loader (forgetting check)
+    # 5. WikiText validation loader (forgetting check), also disk-backed.
     wiki_val_loader = None
     if wiki_val_path and os.path.exists(wiki_val_path):
-        wiki_val_text = open(wiki_val_path, encoding="utf-8").read()
-        wiki_val_loader = create_dataloader(
-            wiki_val_text,
-            tokenizer,
-            batch_size=batch_size,
-            max_length=context,
-            stride=context,  # non-overlapping for clean validation
-            shuffle=False,
-            drop_last=False,
-            num_workers=0,
+        wiki_shards = tokenize_file(wiki_val_path, tokenizer, save_dir, "wikitext_val", "WikiText validation")
+        wiki_total = sum(length for _, length in wiki_shards)
+        wiki_val_loader = disk_dataloader(
+            wiki_shards, batch_size, context, context, end=wiki_total,
+            shuffle=False, drop_last=False
         )
         print(f"WikiText val batches: {len(wiki_val_loader):,} (forgetting check ✓)")
     else:
