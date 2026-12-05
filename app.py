@@ -12,7 +12,10 @@ from generate import load_model, generate, get_device
 
 app = Flask(__name__)
 
-CKPT_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "best_model.pt")
+CKPT_PATH = os.environ.get(
+    "GENESIS_CKPT",
+    os.path.join(os.path.dirname(os.path.abspath(__file__)), "best_model.pt"),
+)
 device    = get_device()
 tokenizer = tiktoken.get_encoding("gpt2")
 model     = load_model(CKPT_PATH, device)

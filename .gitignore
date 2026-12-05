@@ -28,6 +28,12 @@ phase2_log.csv
 
 # Phase 2 data cache
 phase2_data/
+spark_data/
+spark_run/
+spark_pilot_data/
+spark_pilot_run/
+*.pt.tmp
+*.bin.part
 
 # IDE / OS
 .DS_Store

@@ -2,6 +2,7 @@
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
 
 # --- Causal (masked) single-head self-attention ---
@@ -84,15 +85,18 @@ class MultiHeadAttention(nn.Module):
         queries = queries.view(b, num_tokens, self.num_heads, self.head_dim).transpose(1, 2)
         values  = values.view(b, num_tokens, self.num_heads, self.head_dim).transpose(1, 2)
 
-        attn_scores = queries @ keys.transpose(2, 3)  # (b, num_heads, num_tokens, num_tokens)
-
-        mask_bool = self.mask.bool()[:num_tokens, :num_tokens]
-        attn_scores.masked_fill_(mask_bool, -torch.inf)
-
-        attn_weights = torch.softmax(attn_scores / keys.shape[-1] ** 0.5, dim=-1)
-        attn_weights = self.dropout(attn_weights)
-
-        # (b, num_heads, num_tokens, head_dim) -> (b, num_tokens, d_out)
-        context_vec = (attn_weights @ values).transpose(1, 2)
+        if x.device.type == "cuda":
+            # PyTorch selects Flash/memory-efficient attention when supported.
+            context_vec = F.scaled_dot_product_attention(
+                queries, keys, values,
+                is_causal=True,
+                dropout_p=self.dropout.p if self.training else 0.0,
+            ).transpose(1, 2)
+        else:
+            # Preserve the original CPU/MPS path and existing checkpoint keys.
+            scores = queries @ keys.transpose(2, 3)
+            scores.masked_fill_(self.mask.bool()[:num_tokens, :num_tokens], -torch.inf)
+            weights = self.dropout(torch.softmax(scores / self.head_dim ** 0.5, dim=-1))
+            context_vec = (weights @ values).transpose(1, 2)
         context_vec = context_vec.contiguous().view(b, num_tokens, self.d_out)
         return self.out_proj(context_vec)
