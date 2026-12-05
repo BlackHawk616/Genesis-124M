@@ -15,6 +15,97 @@
 
 </div>
 
+## GB10 Spark restart (current path)
+
+Genesis keeps its original GPT-style model, about **162.6M parameters** at the
+new default 512-token context (the old 1,024-token version has 163.0M). The new
+Spark path trains it from random initialization on a more varied 80/20 token
+mix: [FineWeb-Edu sample-10BT](https://huggingface.co/datasets/HuggingFaceFW/fineweb-edu)
+and [Cosmopedia v2](https://huggingface.co/datasets/HuggingFaceTB/smollm-corpus).
+Both dataset cards list ODC-BY; review their terms and provenance for your use.
+This is base language-model training, so it does not create a chat assistant by
+itself. A 163M model will also have limited factual reliability and reasoning.
+
+The earlier WikiText, Colab, and Mac instructions below describe historical
+experiments. They do not feed into this fresh run.
+
+### Set up on Spark
+
+Use a Spark-compatible **CUDA PyTorch build** supplied by the machine or its
+NVIDIA development environment. Avoid replacing it with an unrelated wheel.
+Install the other packages and verify CUDA/BF16 before downloading data:
+
+```bash
+python3 -m pip install numpy tiktoken datasets flask
+python3 -c 'import torch; print(torch.__version__, torch.cuda.is_available(), torch.cuda.is_bf16_supported())'
+nvidia-smi --query-gpu=temperature.gpu --format=csv,noheader,nounits -i 0
+```
+
+The final two values should be `True`, and `nvidia-smi` must return a numeric
+temperature. If temperature is unavailable, the trainer refuses to start by
+default. `--allow-missing-temperature` is an explicit override that disables
+automatic heat pausing; use it only after arranging another way to monitor the
+Spark. GPU temperature alone does not measure chassis or room temperature.
+
+### Prepare data and train
+
+```bash
+# Streams the sources, tokenizes once on the CPU, writes about 6 GB of tokens.
+python3 prepare_spark_data.py --out spark_data
+
+# One conservative 60-minute session; restarts use the same command plus --resume.
+python3 spark_train.py --data spark_data --out spark_run
+python3 spark_train.py --data spark_data --out spark_run --resume
+```
+
+Preparation targets 2.4B FineWeb-Edu and 0.6B Cosmopedia tokens, with separate
+document-level validation splits. It streams data rather than loading a whole
+dataset into RAM. The `.bin` files and `manifest.json` are required for resume;
+do not edit them mid-run. Choose an empty output directory for a new dataset.
+Allow substantial free disk space for token files, source download caches, and
+the roughly 2 GB training checkpoint plus its temporary copy.
+
+Defaults: context 512, microbatch 1, gradient accumulation 16, BF16, two CPU
+threads, 5 minutes active / 2 minutes idle, temperature check every 5 updates,
+pause at 75 °C and resume below 65 °C, checkpoint every 500 updates, and
+checkpoint/exit after 60 minutes. These temperatures are adjustable operating
+choices, **not** an NVIDIA safety rating. Schedule runs around the Spark's
+primary application; an active training burst still uses the GPU heavily.
+
+At the default 8,192 tokens/update, 366,210 updates request roughly 3B training
+tokens. This is an ambitious long run for shared hardware, and useful quality
+is not guaranteed. First run a small pipeline pilot, then use the full data and
+settings after checking its resource use with the Spark owner:
+
+```bash
+python3 prepare_spark_data.py --out spark_pilot_data \
+  --fineweb-tokens 1000000 --cosmopedia-tokens 250000 \
+  --val-tokens-per-source 20000
+python3 spark_train.py --data spark_pilot_data --out spark_pilot_run \
+  --max-steps 20 --eval-every 20 --save-every 20
+```
+
+The pilot checks the pipeline, not model quality. Inspect validation loss during
+the long run and periodically generate samples. The `--max-steps` value is part
+of the learning-rate schedule and must stay the same when resuming a run.
+
+To pause: press Ctrl+C in the training terminal, or send `SIGUSR1`/`SIGTERM`
+to its PID. The current optimizer update finishes, then `spark_run/latest.pt`
+is saved atomically and the process exits. Resume with `--resume`. The 60-minute
+limit and normal completion also save. Temperature pauses keep the process
+alive, doing no training work until the reading cools; Ctrl+C still exits.
+Never use `kill -9` for a planned stop. Run inference from a checkpoint with:
+
+```bash
+python3 generate.py --ckpt spark_run/latest.pt --prompt 'Explain photosynthesis:' --tokens 80
+GENESIS_CKPT=spark_run/latest.pt python3 app.py
+```
+
+Training code: `prepare_spark_data.py`, `spark_train.py`, `model.py`, and
+`attention.py`. PyTorch scaled dot product attention uses an optimized backend
+when the installed build and input permit it; this script does not require
+third-party FlashAttention packages.
+
 ---
 
 ## What is this?
@@ -171,11 +262,31 @@ python app.py
 # Small model (~27M params) for testing
 python run_wiki.py
 
-# Full 163M model — use Colab with GPU
-# See colab_124m.ipynb
+# Phase 2 on an Apple Silicon MacBook Air (downloads and caches data locally)
+python finetune_cosmopedia.py \
+  --phase1 ./path/to/phase1_best_model.pt \
+  --save_dir ./Dataset \
+  --ckpt_dir ./Model \
+  --save_path ./Model/manual.pt \
+  --wiki_val ./wikitext103_val.txt
+
+# While training, save manually from another terminal (macOS):
+kill -USR1 $(pgrep -f "finetune_cosmopedia.py")
+
+# Resume an interrupted local Phase 2 run
+python finetune_cosmopedia.py \
+  --resume ./Model/manual.pt \
+  --save_dir ./Dataset \
+  --ckpt_dir ./Model
+
+# The full 124M model works on MPS, but is intentionally conservative:
+# batch=1, context=512, gradient accumulation=32, and cooling pauses.
+# Install `osx-cpu-temp` separately if you want temperature polling:
+#   brew install osx-cpu-temp
+# Add `--require_temp_sensor` to refuse to start without that reading.
 ```
 
-### Train on Colab (recommended)
+### Train on Colab (historical)
 
 1. Open `colab_124m.ipynb` in Google Colab
 2. Set runtime to **T4 GPU**
@@ -192,7 +303,7 @@ The training pipeline includes:
 - **Cosine LR Schedule** — Linear warmup → cosine decay
 - **Gradient Accumulation** — Effective batch size of 32 on T4 (batch=4 × accum=8)
 - **Gradient Clipping** — `clip_grad_norm_(params, 1.0)`
-- **Auto-resume** — Checkpoints save to Google Drive every 500 steps; survives Colab disconnects
+- **Checkpointing** — Colab saves to Drive every 500 steps; local Mac runs save manually with `SIGUSR1`
 - **CSV Logging** — Step, loss, LR, tokens/sec — persists across sessions
 - **Sample Generation** — Prints model outputs during training for qualitative monitoring
 - **WikiText Forgetting Check** (Phase 2) — Monitors whether new data causes catastrophic forgetting

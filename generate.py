@@ -69,7 +69,8 @@ def _infer_cfg_from_state_dict(state_dict: dict) -> dict:
 
 
 def load_model(ckpt_path: str, device: torch.device, cfg_override: dict | None = None) -> GPTModel:
-    ckpt = torch.load(ckpt_path, map_location=device)
+    # Keep the training optimizer on CPU while building the inference model.
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     if not isinstance(ckpt, dict):
         raise TypeError("Checkpoint must be a dict-like object")
 
@@ -169,8 +170,8 @@ if __name__ == "__main__":
     tokenizer = tiktoken.get_encoding("gpt2")
     model = load_model(args.ckpt, device)
 
-    cfg = load_cfg(args.ckpt)
-    print(f"Model   : emb={cfg['emb_dim']} heads={cfg['n_heads']} layers={cfg['n_layers']}")
+    print(f"Model   : emb={model.tok_emb.embedding_dim} "
+          f"heads={model.trf_blocks[0].att.num_heads} layers={len(model.trf_blocks)}")
     print(f"Prompt  : {args.prompt!r}\n")
 
     output = generate(

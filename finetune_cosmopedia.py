@@ -24,6 +24,9 @@ import gc
 import itertools
 import glob
 import json
+import subprocess
+import signal
+from typing import Optional
 
 import torch
 import torch.nn.functional as F
@@ -46,6 +49,32 @@ from train import (
 from data import create_dataloader
 from tokenizer import text_to_token_ids, token_ids_to_text
 from clean_data import clean_wikitext
+
+
+def read_mac_temperature() -> Optional[float]:
+    """Return CPU temperature from osx-cpu-temp when installed."""
+    try:
+        result = subprocess.run(
+            ["osx-cpu-temp", "-c"], capture_output=True, text=True,
+            timeout=2, check=False,
+        )
+        value = result.stdout.strip().replace("°C", "").replace("C", "")
+        return float(value)
+    except (FileNotFoundError, ValueError, subprocess.SubprocessError):
+        return None
+
+
+def flush_mps_cache() -> None:
+    if torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+
+
+def cool_down(seconds: int) -> None:
+    if seconds <= 0:
+        return
+    flush_mps_cache()
+    print(f"  [thermal pause] cooling for {seconds}s", flush=True)
+    time.sleep(seconds)
 
 
 # ─── Memory-Efficient Dataset ────────────────────────────────────────
@@ -359,12 +388,17 @@ def train_phase2(
     sample_prompts: list = None,
     tokenizer: tiktoken.Encoding = None,
     resume_path: str = None,
+    max_temp: float = 50.0,
+    thermal_check_every: int = 25,
+    cooldown_seconds: int = 10,
+    cooldown_every: int = 250,
+    save_path: str = "manual.pt",
 ) -> tuple:
     """
     Phase 2 training with WikiText forgetting monitor.
 
-    Saves both best_model.pt and latest.pt to checkpoint_dir
-    every eval_freq / save_every steps respectively.
+    Automatic checkpointing is disabled when save_every is zero. On macOS,
+    send SIGUSR1 to the process to save the current state to save_path.
     """
     if sample_prompts is None:
         sample_prompts = ["Once upon a time, there was a"]
@@ -391,6 +425,14 @@ def train_phase2(
     val_losses = []
     skip_steps = 0
     wiki_baseline = None  # set on first eval
+    manual_save_requested = False
+
+    def request_manual_save(signum, frame):
+        nonlocal manual_save_requested
+        manual_save_requested = True
+
+    if hasattr(signal, "SIGUSR1"):
+        signal.signal(signal.SIGUSR1, request_manual_save)
 
     if resume_path and os.path.exists(resume_path):
         state = load_checkpoint(resume_path, model, optimizer, scaler, device)
@@ -458,6 +500,17 @@ def train_phase2(
             skip_steps = 0
 
         for step_in_epoch, (x, y) in enumerate(loader_iter):
+            if (device.type == "mps" and thermal_check_every > 0 and
+                    global_step % thermal_check_every == 0):
+                temperature = read_mac_temperature()
+                if temperature is not None:
+                    print(f"  [thermal] CPU {temperature:.1f}C")
+                    while temperature >= max_temp:
+                        cool_down(cooldown_seconds)
+                        temperature = read_mac_temperature()
+                        if temperature is None:
+                            break
+
             x, y = x.to(device), y.to(device)
 
             # Cosine LR update
@@ -496,6 +549,18 @@ def train_phase2(
                 optimizer.zero_grad()
 
             global_step += 1
+
+            if manual_save_requested:
+                save_checkpoint(
+                    save_path, model, optimizer, scaler, epoch, global_step,
+                    tokens_seen, best_val_loss, train_losses, val_losses,
+                )
+                manual_save_requested = False
+                print(f"  [manual] checkpoint saved → {save_path}")
+
+            if (device.type == "mps" and cooldown_every > 0 and
+                    global_step % cooldown_every == 0):
+                cool_down(cooldown_seconds)
 
             # ── Eval + Log + Sample ──────────────────────────────
             if global_step % eval_freq == 0:
@@ -547,8 +612,8 @@ def train_phase2(
                 )
                 log_file.flush()
 
-                # Save best model
-                if val_loss < best_val_loss:
+                # Save best model only when periodic checkpointing is enabled.
+                if save_every > 0 and val_loss < best_val_loss:
                     best_val_loss = val_loss
                     save_checkpoint(
                         os.path.join(checkpoint_dir, "best_model.pt"),
@@ -573,7 +638,7 @@ def train_phase2(
                         print(f"  Sample: {sample[:150].strip()}")
 
             # ── Periodic checkpoint (latest) ─────────────────────
-            if global_step % save_every == 0:
+            if save_every > 0 and global_step % save_every == 0:
                 latest = os.path.join(checkpoint_dir, "latest.pt")
                 save_checkpoint(
                     latest,
@@ -638,7 +703,7 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--save_dir",
-        default="./phase2_data",
+        default="./Dataset",
         help="Directory to cache downloaded data",
     )
     parser.add_argument(
@@ -653,19 +718,41 @@ if __name__ == "__main__":
     )
     parser.add_argument(
         "--ckpt_dir",
-        default="./checkpoints_cosmopedia",
+        default="./Model",
         help="Directory to save Phase 2 checkpoints",
     )
     parser.add_argument("--log", default="phase2_log.csv")
     parser.add_argument("--epochs", type=int, default=2)
-    parser.add_argument("--batch_size", type=int, default=4)
+    parser.add_argument("--batch_size", type=int, default=1)
+    parser.add_argument("--context", type=int, default=512)
+    parser.add_argument("--stride", type=int, default=256)
     parser.add_argument("--lr_max", type=float, default=1e-4)
-    parser.add_argument("--accum", type=int, default=8)
+    parser.add_argument("--accum", type=int, default=32)
+    parser.add_argument("--phase1", default="./Model/best_model.pt",
+                        help="Phase 1 .pt used for weights-only initialization")
+    parser.add_argument("--max_temp", type=float, default=50.0)
+    parser.add_argument("--thermal_check_every", type=int, default=25)
+    parser.add_argument("--cooldown_seconds", type=int, default=10)
+    parser.add_argument("--cooldown_every", type=int, default=250)
+    parser.add_argument("--require_temp_sensor", action="store_true")
+    parser.add_argument(
+        "--save_every", type=int, default=0,
+        help="Automatic checkpoint interval; 0 disables periodic saves",
+    )
+    parser.add_argument(
+        "--save_path", default="./Model/manual.pt",
+        help="Path used by the manual SIGUSR1 checkpoint",
+    )
     args = parser.parse_args()
 
     device = get_device()
     tokenizer = tiktoken.get_encoding("gpt2")
     print(f"Device: {device}")
+    if device.type == "mps" and read_mac_temperature() is None:
+        message = "Install osx-cpu-temp or disable --require_temp_sensor."
+        if args.require_temp_sensor:
+            raise RuntimeError(f"No macOS temperature sensor detected. {message}")
+        print(f"Warning: no temperature sensor detected. {message}")
 
     # Prepare data
     train_loader, val_loader, wiki_val_loader = prepare_data(
@@ -673,12 +760,20 @@ if __name__ == "__main__":
         wiki_val_path=args.wiki_val,
         tokenizer=tokenizer,
         batch_size=args.batch_size,
+        context=args.context,
+        stride=args.stride,
     )
 
     # Build model
     torch.manual_seed(42)
     model = GPTModel(GPT_124M).to(device)
     print(f"Parameters: {count_parameters(model):,}")
+
+    if args.phase1:
+        checkpoint = torch.load(args.phase1, map_location="cpu")
+        state_dict = checkpoint.get("model_state_dict", checkpoint)
+        model.load_state_dict(state_dict)
+        print(f"Loaded Phase 1 weights: {args.phase1}")
 
     # Optimizer (lighter weight decay for continued pretraining)
     optimizer = torch.optim.AdamW(
@@ -698,7 +793,7 @@ if __name__ == "__main__":
         lr_min=1e-6,
         accum_steps=args.accum,
         eval_freq=500,
-        save_every=500,
+        save_every=args.save_every,
         checkpoint_dir=args.ckpt_dir,
         log_path=args.log,
         sample_prompts=[
@@ -708,4 +803,9 @@ if __name__ == "__main__":
         ],
         tokenizer=tokenizer,
         resume_path=args.resume,
+        max_temp=args.max_temp,
+        thermal_check_every=args.thermal_check_every,
+        cooldown_seconds=args.cooldown_seconds,
+        cooldown_every=args.cooldown_every,
+        save_path=args.save_path,
     )
